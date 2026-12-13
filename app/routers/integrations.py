@@ -33,7 +33,7 @@ def _integration_json(c, row) -> dict:
         return _empty()
     srcs = c.execute("select * from source where integration_id=%s order by name", (row["id"],)).fetchall()
     return {"connected": True, "account": row["account_name"] or row["external_account_id"], "lastSync": K.iso(row["last_synced_at"]),
-            "sources": [{"id": s["external_id"], "name": s["name"], "active": s["is_active"], "cursor": s["cursor"]} for s in srcs]}
+            "sources": [{"id": s["external_id"], "name": s["name"], "active": s["is_active"], "cursor": s["sync_cursor"]} for s in srcs]}
 
 
 @router.get("/projects/{pid}/integrations")
@@ -252,7 +252,7 @@ def ingest(body: Batch, project: dict = Depends(require_project)):
                 continue
             meta = {**item.meta, "author_handle": item.author.handle if item.author else None, "source_state": item.itemStatus}
             if old:
-                c.execute("update evidence set content=%s, metadata=%s, edited_at=%s, item_status='pending' where id=%s",
+                c.execute("update evidence set content=%s, metadata=%s, edited_at=%s, item_status='received' where id=%s",
                           (item.content, Jsonb(meta), item.updatedAt, old["id"]))
                 ev_id = old["id"]
             else:
@@ -293,9 +293,9 @@ def ingest(body: Batch, project: dict = Depends(require_project)):
             if ev_id in failed:                                   # failed processing counts an attempt (at most 3)
                 c.execute("update evidence set item_status='failed', attempts=least(attempts+1, 3) where id=%s", (ev_id,))
             else:                                                 # general chat is kept, marked filtered_out
-                c.execute("update evidence set item_status=%s where id=%s", ("processed" if ev_id in looked_at else "filtered_out", ev_id))
+                c.execute("update evidence set item_status=%s where id=%s", ("extracted" if ev_id in looked_at else "filtered_out", ev_id))
 
-        c.execute("update source set cursor=%s, last_synced_at=%s where id=%s", (body.cursor, body.fetchedAt, src["id"]))
+        c.execute("update source set sync_cursor=%s, last_synced_at=%s where id=%s", (body.cursor, body.fetchedAt, src["id"]))
         c.execute("update integration set last_synced_at=%s where id=%s", (body.fetchedAt, integ["id"]))
         if created_titles:
             K.touch_project(c, project["id"])

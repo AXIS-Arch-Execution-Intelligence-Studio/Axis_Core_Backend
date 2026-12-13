@@ -14,7 +14,9 @@ from ..security import current_user, verify_supabase_token
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-ROLES = ("Technical Lead", "Project Manager")
+ROLES = ("Technical Lead", "Project Manager")        # what the frontend sends and shows
+ROLE_DB = {"Technical Lead": "technical_lead", "Project Manager": "project_manager"}   # what the profile table holds
+ROLE_API = {v: k for k, v in ROLE_DB.items()}
 
 
 class Login(BaseModel):
@@ -50,12 +52,12 @@ def _validate(name: str, email: str, password: str, role: str) -> tuple[str, str
 @router.post("/signup")
 def signup(body: Signup):
     name, email = _validate(body.name, body.email, body.password, body.role)
-    uid = sb.create_user(email, body.password, name, body.role)           # 1) account in Supabase Auth (409 if the email exists)
+    uid = sb.create_user(email, body.password, name, ROLE_DB[body.role])  # 1) account in Supabase Auth (409 if the email exists)
     try:
         with conn() as c:                                                 # 2) our profile + organization, one transaction
             org = c.execute("insert into organization (name) values (%s) returning id",
                             ((body.organization or f"{name}'s organization").strip()[:255],)).fetchone()
-            c.execute("insert into profile (id, organization_id, name, role) values (%s,%s,%s,%s)", (uid, org["id"], name, body.role))
+            c.execute("insert into profile (id, organization_id, name, role) values (%s,%s,%s,%s)", (uid, org["id"], name, ROLE_DB[body.role]))
     except Exception:
         sb.delete_user(uid)                                               # do not leave a half-created account behind
         raise err(500, "Could not create the account.")
@@ -86,7 +88,7 @@ def logout(authorization: str | None = Header(default=None)):
 
 @router.get("/me")
 def me(user: dict = Depends(current_user)):
-    return {"name": user["name"], "email": user["email"], "role": user["role"]}
+    return {"name": user["name"], "email": user["email"], "role": ROLE_API.get(user["role"], user["role"])}
 
 
 class NewMember(BaseModel):
@@ -100,10 +102,10 @@ class NewMember(BaseModel):
 def add_member(body: NewMember, user: dict = Depends(current_user)):
     """A lead/manager creates an account for a colleague in the SAME organization (this is the only way in besides /signup)."""
     name, email = _validate(body.name, body.email, body.password, body.role)
-    uid = sb.create_user(email, body.password, name, body.role)
+    uid = sb.create_user(email, body.password, name, ROLE_DB[body.role])
     try:
         with conn() as c:
-            c.execute("insert into profile (id, organization_id, name, role) values (%s,%s,%s,%s)", (uid, user["organization_id"], name, body.role))
+            c.execute("insert into profile (id, organization_id, name, role) values (%s,%s,%s,%s)", (uid, user["organization_id"], name, ROLE_DB[body.role]))
     except Exception:
         sb.delete_user(uid)
         raise err(500, "Could not create the account.")

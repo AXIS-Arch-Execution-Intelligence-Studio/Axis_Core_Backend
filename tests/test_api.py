@@ -345,9 +345,9 @@ def test_rag_context_check_decision(api):
         h = c.execute("select h.approved, h.channel, k.label, h.check_id, l.event from hitl_decision h join api_key k on k.id=h.api_key_id "
                       "join check_log l on l.id=h.check_id").fetchone()
         logs = c.execute("select event, status from check_log where project_id=%s", (pid,)).fetchall()
-    assert {k: h[k] for k in ("approved", "channel", "label")} == {"approved": False, "channel": "mcp", "label": "agent"}   # recorded against the developer's key
-    assert h["event"] == "decision"                                                       # no check id given and the prompt differed: a new log row
-    assert {"event": "context", "status": "ok"} in logs and {"event": "check", "status": "confirm"} in logs and {"event": "check", "status": "degraded"} in logs
+    assert {k: h[k] for k in ("approved", "channel", "label")} == {"approved": False, "channel": "elicitation", "label": "agent"}   # recorded against the developer's key
+    assert h["event"] == "prompt"                                                       # no check id given and the prompt differed: a new log row
+    assert {"event": "query", "status": "ok"} in logs and {"event": "prompt", "status": "conflict"} in logs and {"event": "prompt", "status": "degraded"} in logs
     chk = ok(api.call("POST", "/rag/check", key, json={"request": "store the redis session data in MongoDB instead", "agent": "Claude Code"}))
     ok(api.call("POST", "/rag/decision", key, json={"constraint_ref": S["con_ref"], "request": "anything", "approved": True, "check_id": chk["checkId"]}), 201)
     with conn() as c:

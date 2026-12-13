@@ -58,7 +58,7 @@ def process_document(doc_id, project_id, name: str, data: bytes) -> None:
     """Runs after the response was sent. Any failure -> status 'Failed' (never leaves 'Processing' forever)."""
     try:
         with conn() as c:
-            src_id = _set_source_status(c, project_id, doc_id, "processing")
+            src_id = _set_source_status(c, project_id, doc_id, "parsing")
         chunks = chunk_text(extract_text(name, data))
         if not chunks:
             raise ValueError("No readable text found in this document.")
@@ -67,7 +67,7 @@ def process_document(doc_id, project_id, name: str, data: bytes) -> None:
             for i, ch in enumerate(chunks):
                 ev = c.execute(
                     """insert into evidence (project_id, source_id, evidence_type, external_id, content, item_status, metadata)
-                       values (%s,%s,'document_section',%s,%s,'processed',%s) returning id""",
+                       values (%s,%s,'document_section',%s,%s,'extracted',%s) returning id""",
                     (project_id, src_id, f"{doc_id}:{i}", ch["text"], Jsonb({"section": ch["section"]})),
                 ).fetchone()
                 ev_ids.append(ev["id"])

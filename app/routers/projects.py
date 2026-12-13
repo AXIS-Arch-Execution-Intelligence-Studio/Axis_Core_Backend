@@ -43,7 +43,7 @@ def create_project(body: ProjectIn, user: dict = Depends(current_user)):
             raise err(409, "A project with this name already exists.")
         p = c.execute("insert into project (organization_id, name, description) values (%s,%s,%s) returning *",
                       (user["organization_id"], name, body.description.strip())).fetchone()
-        c.execute("insert into project_member (project_id, profile_id, role) values (%s,%s,'owner')", (p["id"], user["id"]))
+        c.execute("insert into project_member (project_id, profile_id, role) values (%s,%s,%s)", (p["id"], user["id"], user["role"]))
     return _project(p)
 
 
@@ -187,10 +187,10 @@ _AUDIT_SQL = """
 select a.*, p.name as project_name from (
   select l.id, l.created_at as at, 'context' as kind, coalesce(l.agent, 'agent') as agent, left(l.prompt, 500) as request,
          l.project_id, null::text as constraint_ref, null::boolean as approved,
-         case when l.event = 'context' then 'Returned ' || coalesce(cardinality(l.retrieved_node_ids), 0) || ' rules.'
+         case when l.event = 'query' then 'Returned ' || coalesce(cardinality(l.retrieved_node_ids), 0) || ' rules.'
               when l.status = 'degraded' then 'Allowed without a full check (degraded).'
-              when l.status = 'confirm' then 'Conflict found, developer asked.' else 'No conflict found.' end as note
-    from check_log l where l.event in ('context', 'check')
+              when l.status = 'conflict' then 'Conflict found, developer asked.' else 'No conflict found.' end as note
+    from check_log l
   union all
   select h.id, h.created_at, 'hitl', coalesce(h.agent, 'agent'), left(l.prompt, 500), h.project_id, n.ref, h.approved, null
     from hitl_decision h join check_log l on l.id = h.check_id join knowledge_node n on n.id = h.node_id

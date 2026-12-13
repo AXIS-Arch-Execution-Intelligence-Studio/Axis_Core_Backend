@@ -62,12 +62,12 @@ def record_decision(key: dict, constraint_ref: str, request: str, approved: bool
                 check = None
         if not check:    # the agent did not pass the id: the latest check of this key with the same prompt, else a new row
             check = c.execute(
-                "select id from check_log where project_id=%s and api_key_id=%s and event='check' and prompt=%s order by created_at desc limit 1",
+                "select id from check_log where project_id=%s and api_key_id=%s and event='prompt' and prompt=%s order by created_at desc limit 1",
                 (key["project_id"], key["api_key_id"], request)).fetchone()
         cid = check["id"] if check else K.log_check(c, key["project_id"], event="decision", prompt=request, api_key_id=key["api_key_id"],
                                                     agent=agent or key["label"], status="confirm")
         c.execute(
-            """insert into hitl_decision (project_id, check_id, node_id, api_key_id, approved, channel, agent)
-               values (%s,%s,%s,%s,%s,%s,%s)""",
-            (key["project_id"], cid, node["id"], key["api_key_id"], approved, channel[:50], (agent or key["label"])[:255]))
+            """insert into hitl_decision (project_id, check_id, node_id, api_key_id, question_type, approved, channel, agent)
+               values (%s,%s,%s,%s,'conflict',%s,%s,%s)""",
+            (key["project_id"], cid, node["id"], key["api_key_id"], approved, "elicitation" if channel in ("mcp", "elicitation") else "chat", (agent or key["label"])[:255]))
     return {"recorded": True}

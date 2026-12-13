@@ -3,7 +3,7 @@ from psycopg import Connection
 from psycopg.types.json import Jsonb
 
 from ..db import vec
-from ..embeddings import embed_one
+from ..embeddings import MODEL_NAME, embed_one
 
 PREFIX = {"requirement": "R-", "constraint": "C-", "decision": "D-", "component": "N-"}
 
@@ -47,11 +47,11 @@ def insert_node(
     emb = embedding or embed_one(f"{title}. {body}")
     return c.execute(
         """insert into knowledge_node (project_id, ref, kind, title, body, severity, source_type, source_label, source_detail,
-                                       origin_key, confidence, rule_patterns, created_by, decision_number, embedding)
-           values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector)
+                                       origin_key, confidence, rule_patterns, created_by, decision_number, embedding, embedding_model)
+           values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s)
            returning id, ref, title, body, kind""",
         (project_id, ref, kind, title, body, severity, source_type, source_label, source_detail, origin_key, confidence,
-         Jsonb(rule_patterns) if rule_patterns else None, created_by, seq, vec(emb)),
+         Jsonb(rule_patterns) if rule_patterns else None, created_by, seq, vec(emb), MODEL_NAME),
     ).fetchone()
 
 
@@ -102,7 +102,10 @@ def list_rules(c: Connection, project_id) -> list[dict]:
 
 def log_check(c: Connection, project_id, *, event: str, prompt: str, api_key_id=None, agent: str | None = None, status: str = "ok",
               retrieved_node_ids: list | None = None, llm_output: dict | None = None, timings_ms: dict | None = None) -> str:
-    """Every context request / prompt check writes one check_log row. Returns its id (a developer's answer links to it)."""
+    """Every context request / prompt check writes one check_log row. Returns its id (a developer's answer links to it).
+    The callers say context/check/decision and allow/confirm/failed; the table holds the RAG words (query/prompt, ok/conflict/degraded)."""
+    event = "query" if event == "context" else "prompt"
+    status = {"allow": "ok", "confirm": "conflict", "failed": "degraded"}.get(status, status)
     return c.execute(
         """insert into check_log (project_id, api_key_id, agent, event, prompt, status, retrieved_node_ids, llm_output, timings_ms)
            values (%s,%s,%s,%s,%s,%s,%s::uuid[],%s,%s) returning id""",

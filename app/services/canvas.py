@@ -5,7 +5,7 @@ from collections import defaultdict, deque
 
 from psycopg import Connection
 
-from ..embeddings import embed_many
+from ..embeddings import MODEL_NAME, embed_many
 from . import knowledge as K
 
 
@@ -122,7 +122,7 @@ def sync_structural_rules(c: Connection, project_id, generated: list[dict]) -> t
         else:
             c.execute(
                 """update knowledge_node set title=%s, body=%s, severity=%s, status='active', superseded_at=null, source_label=%s,
-                          embedding=%s::vector where id=%s""",
-                (g["title"], g["body"], g["severity"], g["source"]["label"], K.vec(e), prev["id"]),
+                          embedding=%s::vector, embedding_model=%s where id=%s""",
+                (g["title"], g["body"], g["severity"], g["source"]["label"], K.vec(e), MODEL_NAME, prev["id"]),
             )
     return added, superseded

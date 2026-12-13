@@ -16,7 +16,7 @@ def project(server):
         uid = uuid.uuid4()
         c.execute("insert into auth.users (id, email) values (%s,%s)", (uid, f"{uid}@t.io"))
         org = c.execute("insert into organization (name) values ('T') returning id").fetchone()["id"]
-        c.execute("insert into profile (id, organization_id, name, role) values (%s,%s,'T','Technical Lead')", (uid, org))
+        c.execute("insert into profile (id, organization_id, name, role) values (%s,%s,'T','technical_lead')", (uid, org))
         pid = c.execute("insert into project (organization_id, name) values (%s,%s) returning id", (org, f"p-{uid}")).fetchone()["id"]
     return {"pid": pid, "org": org, "uid": uid}
 
@@ -93,7 +93,7 @@ def test_rls_isolates_organizations(project, dburl):
         uid2 = uuid.uuid4()
         c.execute("insert into auth.users (id, email) values (%s,%s)", (uid2, f"{uid2}@o.io"))
         org2 = c.execute("insert into organization (name) values ('O2') returning id").fetchone()["id"]
-        c.execute("insert into profile (id, organization_id, name, role) values (%s,%s,'B','Project Manager')", (uid2, org2))
+        c.execute("insert into profile (id, organization_id, name, role) values (%s,%s,'B','project_manager')", (uid2, org2))
         p2 = c.execute("insert into project (organization_id, name) values (%s,'secret-proj') returning id", (org2,)).fetchone()["id"]
         mk(c, p2, "Org2 secret rule", "Only org two may read this rule body.")
         c.execute("insert into api_key (project_id, created_by, label, key_hash, last4) values (%s,%s,'k','h'||%s,'abcd')", (p2, uid2, str(uid2)))
@@ -229,12 +229,19 @@ def test_migration_0006_upgrades_a_database_with_data(dburl):
             c.execute("insert into canvas_version (project_id, kind, version, nodes, edges, summary) values (%s,'structural',1,'[]','[]','s')", (pid,))
             c.execute((root / "supabase/migrations/0006_align_dev_schema.sql").read_text())
             q = lambda sql: c.execute(sql).fetchall()  # noqa: E731
+            c.execute((root / "supabase/migrations/0007_follow_rag_values.sql").read_text())   # Core follows the RAG values
+            assert q("select role from profile") == [("technical_lead",)]
+            assert q("select event, status from check_log order by event") == [("prompt", "conflict"), ("query", "ok")]   # old 'check'/'confirm' and 'context'/'ok'
+            assert q("select channel, question_type from hitl_decision") == [("elicitation", "conflict")]
+            assert q("select link_type from trace_link") == [("supersedes",)]
+            assert q("select item_status from evidence") == [("received",)]
+            assert q("select count(*) from knowledge_node where embedding is not null") == [(0,)]            # old-model vectors are cleared
             assert q("select name from profile") == [("A",)]
             assert q("select count(*) from project_member where profile_id is not null") == [(1,)]
             assert q("select source_type, status from source where project_id is not null") == [("document", "done")]   # the document became a source
             assert q("select evidence_type, metadata from evidence") == [("document_section", {})]
             assert q("select count(*) from evidence where source_id is not null") == [(1,)]
-            assert q("select count(*) from check_log where event='context'") == [(1,)]                                  # the context audit row moved
+            assert q("select count(*) from check_log where event='query'") == [(1,)]                                  # the context audit row moved
             assert q("select count(*) from hitl_decision h join check_log l on l.id = h.check_id where l.prompt='req'") == [(1,)]
             assert q("select severity, pr_check_id is null from drift_alert") == [("medium", True)]
             assert q("select superseded_at is not null from knowledge_node where status='superseded'") == [(True,)]
@@ -272,3 +279,25 @@ def test_dev_erd_tables_and_columns_exist(server):
             have = {r["column_name"] for r in c.execute("select column_name from information_schema.columns where table_name=%s", (table,)).fetchall()}
             assert set(cols.split()) <= have, (table, set(cols.split()) - have)
         assert c.execute("select to_regclass('audit_event') as t").fetchone()["t"] is None
+
+
+def test_rag_values_and_embedding_trigger(dburl):
+    """Migration 0007: the RAG allowed values are enforced, and editing a rule's text clears its vector."""
+    import psycopg
+    from app.embeddings import embed_one
+    from app.services.knowledge import vec
+    with psycopg.connect(dburl, autocommit=True) as c:
+        org = c.execute("insert into organization (name) values ('T7') returning id").fetchone()[0]
+        pid = c.execute("insert into project (organization_id, name) values (%s,'p7') returning id", (org,)).fetchone()[0]
+        nid = c.execute("insert into knowledge_node (project_id, ref, kind, title, body, status, source_type, source_label, embedding, embedding_model) "
+                        "values (%s,'C-7','constraint','t','b','pending','slack','x',%s::vector,'m') returning id", (pid, vec(embed_one("t. b")))).fetchone()[0]
+        c.execute("update knowledge_node set severity='low' where id=%s", (nid,))                       # other columns keep the vector
+        assert c.execute("select embedding is not null from knowledge_node where id=%s", (nid,)).fetchone() == (True,)
+        c.execute("update knowledge_node set body='new' where id=%s", (nid,))
+        assert c.execute("select embedding is null, embedding_model is null from knowledge_node where id=%s", (nid,)).fetchone() == (True, True)
+        for bad in ("update knowledge_node set status='active2' where id=%s", "update knowledge_node set kind='x' where id=%s"):
+            try:
+                c.execute(bad, (nid,))
+            except psycopg.errors.CheckViolation:
+                continue
+            raise AssertionError(bad)
