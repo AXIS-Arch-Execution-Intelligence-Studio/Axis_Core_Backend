@@ -39,3 +39,5 @@ fyp_demo-main/
 
 #Rag Backend
 Rag-Backend/
+# Per-folder agent notes (local only)
+CONTEXT.md

@@ -66,6 +66,36 @@ def _gemini_reply(prompt: str) -> dict:
     return {}
 
 
+RAG = {"token": "rag-test-token", "down": False}
+
+
+def _rag_upload(project_id: str, filename: str, data: bytes, uploaded_by: str | None) -> tuple[int, dict]:
+    """Stands in for the RAG back-end's POST /v1/projects/{id}/documents: stores the `source`, its sections as evidence and
+    one rule per matching section, all in the shared database, writing only the columns the real RAG service knows."""
+    if filename.endswith(".pdf") and not data.startswith(b"%PDF-1"):
+        return 422, {"error": {"code": "invalid_document", "message": "The file cannot be read as a PDF."}}
+    from app.db import vec                                   # the real RAG service embeds the rules in a job; the stub does it at once
+    from app.embeddings import MODEL_NAME, embed_one
+    text = data.decode("utf-8", "replace")
+    sections = [x.strip() for x in re.split(r"\n\s*\n", text) if x.strip() and not x.strip().startswith("#")]
+    with psycopg.connect(DB_URL["url"], autocommit=True) as c:
+        src = c.execute(
+            """insert into source (project_id, integration_id, source_type, external_id, name, status, size_bytes, file_format, uploaded_at, created_by)
+               values (%s,null,'document',%s,%s,'done',%s,%s,now(),%s) returning id, name, size_bytes, status, uploaded_at, created_at""",
+            (project_id, str(uuid.uuid4()), filename, len(data), filename.rsplit(".", 1)[-1], uploaded_by)).fetchone()
+        for i, sec in enumerate(sections):
+            ev = c.execute("""insert into evidence (project_id, source_id, evidence_type, external_id, content, item_status, metadata)
+                              values (%s,%s,'document_section',%s,%s,'extracted','{}') returning id""", (project_id, src[0], f"v1:{i}", sec)).fetchone()
+            for it in _gemini_reply("TEXTS:\n[0] " + sec)["items"]:       # like the RAG worker: no ref, no source_* (migration 0008 fills them)
+                n = c.execute("""insert into knowledge_node (project_id, kind, title, body, severity, confidence, rule_patterns, embedding, embedding_model)
+                                 values (%s,%s,%s,%s,%s,%s,%s,%s::vector,%s) returning id""",
+                              (project_id, it["kind"], it["title"], it["body"], it["severity"], it["confidence"],
+                               json.dumps({"forbidden_terms": it["forbidden_terms"]}) if it.get("forbidden_terms") else None,
+                               vec(embed_one(f"{it['title']}. {it['body']}")), MODEL_NAME)).fetchone()
+                c.execute("insert into evidence_link (node_id, evidence_id, project_id, quote) values (%s,%s,%s,%s)", (n[0], ev[0], project_id, it["quote"]))
+    return 202, {"id": str(src[0]), "project_id": project_id, "name": src[1], "size_bytes": src[2], "version": 1, "status": src[3]}
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):  # silence
         pass
@@ -105,8 +135,24 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {})
         self._send(404, {})
 
+    def _rag(self, project_id: str):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        CALLS.append(("POST", self.path, dict(self.headers)))
+        if RAG["down"]:
+            return self._send(500, {"error": {"code": "boom", "message": "internal"}})
+        if self.headers.get("Authorization") != f"Bearer {RAG['token']}":
+            return self._send(401, {"error": {"code": "http_401", "message": "Invalid or missing service token."}})
+        m = re.search(rb'name="file"; filename="([^"]*)"\r\n(?:[^\r\n]+\r\n)*\r\n(.*?)\r\n--', raw, re.S)
+        by = re.search(rb'name="uploaded_by"\r\n\r\n([^\r]*)', raw)
+        code, out = _rag_upload(project_id, m.group(1).decode(), m.group(2), by.group(1).decode() if by else None) if m else (422, {"error": {"message": "no file"}})
+        self._send(code, out)
+
     def do_POST(self):
         u = urlparse(self.path)
+        rm = re.fullmatch(r"/v1/projects/([0-9a-f-]+)/documents", u.path)
+        if rm:
+            return self._rag(rm.group(1))
         q = parse_qs(u.query)
         body = self._body()
         CALLS.append(("POST", u.path, dict(self.headers)))

@@ -41,6 +41,10 @@ class Settings:
         self.gemini_model = _env("GEMINI_MODEL", "gemini-2.5-flash")
         self.gemini_base_url = _env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com")
         self.embedder = _env("EMBEDDER", "fastembed")
+        # RAG back-end: document upload, parsing, extraction and embeddings run there; Core only forwards the file.
+        self.rag_url = _env("RAG_URL", "http://localhost:8100").rstrip("/")
+        self.rag_service_token = _env("RAG_SERVICE_TOKEN")      # the RAG service's SERVICE_TOKEN
+        self.rag_timeout_s = float(_env("RAG_TIMEOUT_S", "30"))
         self.slack_client_id = _env("SLACK_CLIENT_ID")
         self.slack_client_secret = _env("SLACK_CLIENT_SECRET")
         self.slack_scopes = _env("SLACK_USER_SCOPES", "channels:read,groups:read,channels:history,groups:history,users:read")

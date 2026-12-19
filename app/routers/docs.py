@@ -1,22 +1,34 @@
-"""Document upload. The request returns at once with status 'Processing'; a background task does
-extract text -> chunk -> embed -> extract rules -> de-duplicate. The UI polls GET /docs until 'Indexed' / 'Failed'.
+"""Documents. Core only forwards an upload to the RAG back-end (`POST /v1/projects/{id}/documents`); the RAG service
+stores the file, parses it, extracts rules and embeds them. Core and RAG share one database, so the list reads the
+`source` row the RAG service created (source_type 'document', no integration) instead of calling RAG again.
 
-Each upload is also a `source` row with source_type 'document' and no integration (external_id = the document id).
-Its status moves queued -> processing -> done | failed. Each section of the text is an `evidence` row of type
-'document_section' (heading in metadata). The `document` row keeps what the upload screen shows."""
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Response, UploadFile
+Status shown to the UI: queued / parsing / extracting -> 'Processing', done -> 'Indexed', failed -> 'Failed'.
+If the RAG service is down or not configured the upload answers 503 (an upload is not an agent request, so nothing
+is silently lost); agent checks are not affected."""
+import requests
+from fastapi import APIRouter, Depends, File, Response, UploadFile
 
 from ..config import get_settings
-from ..db import Jsonb, conn
+from ..db import conn
 from ..errors import err
 from ..security import current_user, require_project
 from ..services import knowledge as K
-from ..services import pipeline
-from ..services.chunking import chunk_text, extract_text
-from ..services.extraction import extract_rules
-from ..llm import LLMError
 
 router = APIRouter(tags=["documents"])
+
+UI_STATUS = {"queued": "Processing", "parsing": "Processing", "extracting": "Processing", "done": "Indexed", "failed": "Failed"}
+
+# One row per uploaded document. A document made before the RAG hand-over has no file columns, so size comes from the old
+# `document` row (matched by external_id) and the upload time falls back to created_at.
+LIST_SQL = """
+select s.id, s.name, s.status, s.error,
+       coalesce(s.size_bytes, d.size_bytes, 0) as size_bytes,
+       coalesce(s.uploaded_at, s.created_at) as uploaded_at,
+       (select count(distinct l.node_id) from evidence_link l join evidence e on e.id = l.evidence_id
+         where e.source_id = s.id) as extracted
+from source s left join document d on d.id::text = s.external_id and d.project_id = s.project_id
+where s.project_id = %s and s.source_type = 'document' and s.integration_id is null
+"""
 
 
 def size_label(n: int) -> str:
@@ -25,89 +37,63 @@ def size_label(n: int) -> str:
 
 def _doc(r: dict) -> dict:
     return {"id": str(r["id"]), "name": r["name"], "sizeLabel": size_label(r["size_bytes"]), "uploadedAt": K.iso(r["uploaded_at"]),
-            "status": r["status"], "extracted": r["extracted"]}
+            "status": UI_STATUS.get(r["status"], "Processing"), "extracted": r["extracted"]}
 
 
 @router.get("/projects/{pid}/docs")
 def list_docs(project: dict = Depends(require_project)):
     with conn() as c:
-        return [_doc(r) for r in c.execute("select * from document where project_id=%s order by uploaded_at desc", (project["id"],)).fetchall()]
+        return [_doc(r) for r in c.execute(LIST_SQL + " order by uploaded_at desc", (project["id"],)).fetchall()]
 
 
 @router.post("/projects/{pid}/docs", status_code=201)
-def upload_doc(background: BackgroundTasks, file: UploadFile = File(...), project: dict = Depends(require_project), user: dict = Depends(current_user)):
+def upload_doc(file: UploadFile = File(...), project: dict = Depends(require_project), user: dict = Depends(current_user)):
+    s = get_settings()
     name = (file.filename or "document").strip()
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     if ext not in ("pdf", "docx", "md"):
         raise err(415, "Only PDF, DOCX and MD files are supported.")
-    limit = get_settings().max_upload_bytes
-    data = file.file.read(limit + 1)
-    if len(data) > limit:
+    data = file.file.read(s.max_upload_bytes + 1)
+    if len(data) > s.max_upload_bytes:
         raise err(413, "The document exceeds the maximum allowed size.")
+    if not s.rag_service_token:
+        raise err(503, "Document processing is not configured (RAG_SERVICE_TOKEN is not set).")
+    try:
+        r = requests.post(f"{s.rag_url}/v1/projects/{project['id']}/documents", files={"file": (name, data)},
+                          data={"uploaded_by": str(user["id"])}, headers={"Authorization": f"Bearer {s.rag_service_token}"},
+                          timeout=s.rag_timeout_s)
+    except requests.RequestException:
+        raise err(503, "The document service is not reachable. Try again in a moment.")
+    if r.status_code not in (200, 202):
+        raise err(r.status_code if r.status_code in (409, 413, 415, 422) else 503, _rag_message(r))
     with conn() as c:
-        row = c.execute("insert into document (project_id, name, size_bytes, uploaded_by) values (%s,%s,%s,%s) returning *",
-                        (project["id"], name[:500], len(data), user["id"])).fetchone()
-        c.execute("insert into source (project_id, integration_id, source_type, external_id, name, status) values (%s,null,'document',%s,%s,'queued')",
-                  (project["id"], str(row["id"]), name[:255]))
+        row = c.execute(LIST_SQL + " and s.id = %s", (project["id"], r.json()["id"])).fetchone()
         K.touch_project(c, project["id"])
-    background.add_task(process_document, row["id"], project["id"], name, data)
+    if row is None:                                    # RAG answered but wrote to another database: a set-up mistake
+        raise err(503, "The document service did not store the document in this project's database.")
     return _doc(row)
 
 
-def process_document(doc_id, project_id, name: str, data: bytes) -> None:
-    """Runs after the response was sent. Any failure -> status 'Failed' (never leaves 'Processing' forever)."""
+def _rag_message(r: requests.Response) -> str:
+    """The RAG service answers {"error": {"message": ...}}; its message can be shown to the user as is."""
     try:
-        with conn() as c:
-            src_id = _set_source_status(c, project_id, doc_id, "parsing")
-        chunks = chunk_text(extract_text(name, data))
-        if not chunks:
-            raise ValueError("No readable text found in this document.")
-        ev_ids = []
-        with conn() as c:                                           # evidence is stored as text only; only rules are embedded
-            for i, ch in enumerate(chunks):
-                ev = c.execute(
-                    """insert into evidence (project_id, source_id, evidence_type, external_id, content, item_status, metadata)
-                       values (%s,%s,'document_section',%s,%s,'extracted',%s) returning id""",
-                    (project_id, src_id, f"{doc_id}:{i}", ch["text"], Jsonb({"section": ch["section"]})),
-                ).fetchone()
-                ev_ids.append(ev["id"])
-        created = 0
-        for start in range(0, len(chunks), 5):                      # 5 chunks per LLM call keeps the bill small
-            batch = chunks[start:start + 5]
-            cands = extract_rules([b["text"] for b in batch])
-            with conn() as c:
-                for cand in cands:
-                    ch = batch[cand.source_index]
-                    src = {"type": "document", "label": name, "detail": f"§ {ch['section']}" if ch["section"] else f"part {start + cand.source_index + 1}"}
-                    outcome, node = pipeline.consolidate(c, project_id, cand, source=src, evidence_id=ev_ids[start + cand.source_index])
-                    if outcome != "duplicate":
-                        created += 1
-        with conn() as c:
-            c.execute("update document set status='Indexed', extracted=%s where id=%s", (created, doc_id))
-            _set_source_status(c, project_id, doc_id, "done")
-    except Exception as e:  # noqa: BLE001 - a background task must never die silently
-        msg = str(e)[:300] if isinstance(e, (ValueError, LLMError)) else "Processing failed."
-        with conn() as c:
-            c.execute("update document set status='Failed', error=%s where id=%s", (msg, doc_id))
-            _set_source_status(c, project_id, doc_id, "failed", msg)
-
-
-def _set_source_status(c, project_id, doc_id, status: str, error: str | None = None):
-    """Moves the document's `source` row to `status` and returns its id (None if the row is gone)."""
-    row = c.execute(
-        """update source set status=%s, error=%s, last_synced_at=now()
-           where project_id=%s and source_type='document' and integration_id is null and external_id=%s returning id""",
-        (status, error, project_id, str(doc_id))).fetchone()
-    return row["id"] if row else None
+        return str(r.json()["error"]["message"])[:300]
+    except (ValueError, KeyError, TypeError):
+        return "The document service could not process this file."
 
 
 @router.delete("/projects/{pid}/docs/{doc_id}", status_code=204)
 def delete_doc(doc_id: str, project: dict = Depends(require_project)):
+    """Removes the document, the rules that came only from it, and its evidence. The stored file stays in the RAG bucket
+    (the RAG service has no delete route yet)."""
     with conn() as c:
-        d = c.execute("select name from document where id=%s and project_id=%s", (doc_id, project["id"])).fetchone()
-        if d:
-            c.execute("delete from knowledge_node where project_id=%s and source_type='document' and source_label=%s", (project["id"], d["name"]))
-            c.execute("delete from source where project_id=%s and source_type='document' and integration_id is null and external_id=%s",
-                      (project["id"], str(doc_id)))
-            c.execute("delete from document where id=%s", (doc_id,))   # its evidence goes with the source (on delete cascade)
+        s = c.execute("select id from source where project_id=%s and source_type='document' and integration_id is null and (id::text=%s or external_id=%s)",
+                      (project["id"], doc_id, doc_id)).fetchone()
+        if s:
+            c.execute("""delete from knowledge_node n where n.project_id=%s
+                           and exists (select 1 from evidence_link l join evidence e on e.id=l.evidence_id where l.node_id=n.id and e.source_id=%s)
+                           and not exists (select 1 from evidence_link l join evidence e on e.id=l.evidence_id where l.node_id=n.id and e.source_id<>%s)""",
+                      (project["id"], s["id"], s["id"]))
+            c.execute("delete from source where id=%s", (s["id"],))          # its evidence goes with it (on delete cascade)
+            c.execute("delete from document where project_id=%s and id::text=%s", (project["id"], doc_id))
     return Response(status_code=204)

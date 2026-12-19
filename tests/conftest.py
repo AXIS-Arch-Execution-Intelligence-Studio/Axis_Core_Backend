@@ -56,7 +56,7 @@ def server(dburl, stubs):
         "DATABASE_URL": dburl, "SUPABASE_URL": stub_url, "SUPABASE_SECRET_KEY": S.SECRET_KEY, "SUPABASE_ANON_KEY": "sb_publishable_test",
         "TOKEN_VAULT_KEY": base64.b64encode(os.urandom(32)).decode(), "EMBEDDER": "hash", "GEMINI_API_KEY": "test",
         "GEMINI_BASE_URL": stub_url, "CORS_ORIGINS": "http://localhost:5173", "PUBLIC_BASE_URL": base,
-        "SLACK_CLIENT_ID": "cid", "SLACK_CLIENT_SECRET": "csecret", "SLACK_TOKEN_URL": f"{stub_url}/slack/token",
+        "RAG_URL": stub_url, "RAG_SERVICE_TOKEN": S.RAG["token"], "SLACK_CLIENT_ID": "cid", "SLACK_CLIENT_SECRET": "csecret", "SLACK_TOKEN_URL": f"{stub_url}/slack/token",
         "SLACK_REVOKE_URL": f"{stub_url}/slack/revoke",
     })
     from app.config import reset_settings

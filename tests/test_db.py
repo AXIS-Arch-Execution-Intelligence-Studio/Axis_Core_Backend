@@ -3,6 +3,7 @@ import pathlib
 import uuid
 
 import psycopg
+import psycopg.rows
 import pytest
 
 from app import db
@@ -301,3 +302,24 @@ def test_rag_values_and_embedding_trigger(dburl):
             except psycopg.errors.CheckViolation:
                 continue
             raise AssertionError(bad)
+
+
+# ---------------------------------------------------------------- 0008: rules written by the RAG back-end
+def test_rag_style_rule_gets_ref_and_source(project):
+    """The RAG worker inserts a rule without ref/source_*; the database fills them, and the evidence link adds the real source."""
+    pid = project["pid"]
+    with db.conn() as c:
+        c.row_factory = psycopg.rows.tuple_row
+        src = c.execute("insert into source (project_id, source_type, external_id, name) values (%s,'document','d9','Spec.md') returning id", (pid,)).fetchone()[0]
+        ev = c.execute("insert into evidence (project_id, source_id, evidence_type, external_id, content, heading_path) values (%s,%s,'document_section','v1:0','x',%s) returning id",
+                       (pid, src, ["Caching", "TTL"])).fetchone()[0]
+        n = c.execute("insert into knowledge_node (project_id, kind, title, body) values (%s,'decision','t','b') returning id", (pid,)).fetchone()[0]
+        ref, st, sl = c.execute("select ref, source_type, source_label from knowledge_node where id=%s", (n,)).fetchone()
+        assert ref.startswith("D-") and st == "document" and sl == ""                         # placeholders until the link exists
+        c.execute("insert into evidence_link (node_id, evidence_id, project_id, quote) values (%s,%s,%s,'q')", (n, ev, pid))
+        assert c.execute("select source_type, source_label, source_detail from knowledge_node where id=%s", (n,)).fetchone() == ("document", "Spec.md", "Caching > TTL")
+        m = c.execute("insert into knowledge_node (project_id, kind, title, body) values (%s,'constraint','t2','b2') returning ref", (pid,)).fetchone()[0]
+        assert m.startswith("C-") and m != ref
+        # a rule Core writes with its own ref and source is left alone
+        k = c.execute("insert into knowledge_node (project_id, ref, kind, title, body, source_type, source_label) values (%s,'CV-DB','component','db','b','canvas','Structural') returning ref, source_label", (pid,)).fetchone()
+        assert k == ("CV-DB", "Structural")

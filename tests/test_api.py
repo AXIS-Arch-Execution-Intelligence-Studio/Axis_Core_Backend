@@ -208,13 +208,13 @@ def test_document_upload_pipeline(api):
     pid, t = S["pid"], S["tok"]
     assert api.call("POST", f"/projects/{pid}/docs", t, files={"file": ("notes.txt", b"hello")}).status_code == 415
     d = ok(api.call("POST", f"/projects/{pid}/docs", t, files={"file": ("arch.md", DOC)}), 201)
-    assert d["status"] == "Processing" and d["name"] == "arch.md" and d["sizeLabel"] == "1 KB"
-    for _ in range(50):
-        docs = ok(api.call("GET", f"/projects/{pid}/docs", t))
-        if docs[0]["status"] != "Processing":
-            break
-        time.sleep(0.2)
+    assert d["name"] == "arch.md" and d["sizeLabel"] == "1 KB" and d["status"] == "Indexed" and d["extracted"] >= 1   # the RAG stub finishes at once
+    docs = ok(api.call("GET", f"/projects/{pid}/docs", t))
     assert docs[0]["status"] == "Indexed" and docs[0]["extracted"] >= 1
+    # Core forwarded the file to the RAG service with the shared token and the uploader's profile id
+    from tests import stubs as ST
+    sent = [h for m, p, h in ST.CALLS if m == "POST" and p == f"/v1/projects/{pid}/documents"]
+    assert sent and sent[-1]["Authorization"] == f"Bearer {ST.RAG['token']}"
     rules = [r for r in ok(api.call("GET", f"/projects/{pid}/rules", t)) if r["source"]["type"] == "document"]
     assert rules and rules[0]["source"]["label"] == "arch.md" and re.match(r"^[RCD]-1\d\d$", rules[0]["ref"])
     assert any("Redis" in r["title"] for r in rules)
@@ -222,25 +222,25 @@ def test_document_upload_pipeline(api):
     # the upload is a `source` of type document with no integration, and its chunks hang off it
     from app.db import conn
     with conn() as c:
-        src = c.execute("select * from source where project_id=%s and external_id=%s", (pid, d["id"])).fetchone()
+        src = c.execute("select * from source where project_id=%s and id=%s", (pid, d["id"])).fetchone()
         n = c.execute("select count(*) as n from evidence where source_id=%s and evidence_type='document_section'", (src["id"],)).fetchone()["n"]
         sec = c.execute("select metadata, thread_key from evidence where source_id=%s limit 1", (src["id"],)).fetchone()
         q = c.execute("select l.quote from evidence_link l join evidence e on e.id=l.evidence_id where e.source_id=%s", (src["id"],)).fetchall()
     assert src["source_type"] == "document" and src["integration_id"] is None and src["name"] == "arch.md"
     assert src["status"] == "done" and src["error"] is None and n >= 1
-    assert "section" in sec["metadata"] and q and all(x["quote"] and x["quote"].lower() in DOC.decode().lower() for x in q)   # exact source sentence, stored with the link
+    assert q and all(x["quote"] and x["quote"].lower() in DOC.decode().lower() for x in q)   # exact source sentence, stored with the link
     assert set(d) == {"id", "name", "sizeLabel", "uploadedAt", "status", "extracted"}        # the upload response did not change
-    # a document that cannot be read ends as Failed, not stuck on Processing
-    bad = ok(api.call("POST", f"/projects/{pid}/docs", t, files={"file": ("broken.pdf", b"%PDF-not-really")}), 201)
-    for _ in range(50):
-        st = next(x for x in ok(api.call("GET", f"/projects/{pid}/docs", t)) if x["id"] == bad["id"])["status"]
-        if st != "Processing":
-            break
-        time.sleep(0.2)
-    assert st == "Failed"
+    # a file the RAG service rejects is passed on with its message; nothing is left behind
+    bad = api.call("POST", f"/projects/{pid}/docs", t, files={"file": ("broken.pdf", b"%PDF-not-really")})
+    assert bad.status_code == 422 and bad.json()["detail"] == "The file cannot be read as a PDF."
     with conn() as c:
-        src = c.execute("select status, error from source where project_id=%s and external_id=%s", (pid, bad["id"])).fetchone()
-    assert src["status"] == "failed" and src["error"]
+        assert c.execute("select count(*) as n from source where project_id=%s and name='broken.pdf'", (pid,)).fetchone()["n"] == 0
+    # RAG down or refusing the token: a clear 503, not a crash
+    ST.RAG["down"] = True
+    try:
+        assert api.call("POST", f"/projects/{pid}/docs", t, files={"file": ("again.md", DOC)}).status_code == 503
+    finally:
+        ST.RAG["down"] = False
 
 
 # ---------------------------------------------------------------- integrations + ingest
@@ -490,7 +490,7 @@ def test_disconnect_and_cleanup(api):
     assert [r for r in ok(api.call("GET", f"/projects/{pid}/rules", t)) if r["source"]["label"] == "arch.md"] == []
     from app.db import conn
     with conn() as c:
-        assert c.execute("select 1 from source where project_id=%s and external_id=%s", (pid, S["doc_id"])).fetchone() is None
+        assert c.execute("select 1 from source where project_id=%s and id=%s", (pid, S["doc_id"])).fetchone() is None
         # Slack sources carry their project; the integrations screen never lists document sources
         assert c.execute("select count(*) as n from source where project_id=%s and source_type='slack_channel'", (pid,)).fetchone()["n"] == 2
     assert api.call("DELETE", f"/projects/{pid}", t).status_code == 204
