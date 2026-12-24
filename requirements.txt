@@ -7,6 +7,4 @@ PyJWT[crypto]>=2.9        # verifies Supabase JWTs (ES256/RS256 via JWKS)
 cryptography>=43          # AES-256-GCM for OAuth tokens
 python-multipart>=0.0.9   # file upload
 fastembed>=0.4            # BAAI/bge-small-en-v1.5 embeddings (384-d, CPU)
-pypdf>=5.0                # PDF text
-python-docx>=1.1          # DOCX text
 pytest>=8

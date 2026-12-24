@@ -5,7 +5,6 @@ import os
 import pytest
 
 from app.services import canvas as CV
-from app.services.chunking import chunk_text
 from app.services.extraction import looks_like_a_rule
 from app.services.linter import deterministic_hits
 from app.services.retrieval import tsquery_from_text
@@ -17,15 +16,6 @@ def test_tsquery_is_safe_and_or_joined():
     q = tsquery_from_text("'; drop table x; -- & | ! ( ) :*")
     assert all(ch not in q.replace(" | ", "") for ch in "&!():*;'-"), q
     assert tsquery_from_text("the and of") == ""
-
-
-def test_chunking_keeps_sections():
-    md = "# Auth\n\n" + ("All tokens expire after one hour. " * 5) + "\n\n## Data\n\n" + ("Databases are only reached via the API service. " * 4)
-    ch = chunk_text(md)
-    assert [c["section"] for c in ch] == ["Auth", "Data"]
-    long = "# Big\n\n" + ("Sentence number one is here. " * 200)
-    assert all(len(c["text"]) <= 1500 for c in chunk_text(long))
-    assert len(chunk_text(long)) >= 3
 
 
 def test_rule_filter():
