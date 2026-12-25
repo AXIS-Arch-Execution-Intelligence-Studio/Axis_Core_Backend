@@ -178,16 +178,7 @@ def set_source_active(provider: str, source_id: str, body: ActiveIn, project: di
 def disconnect(provider: str, project: dict = Depends(require_project)):
     provider = _provider(provider)
     with conn() as c:
-        secrets_ = c.execute("select id from integration_secret where project_id=%s and provider=%s", (project["id"], provider)).fetchall()
-        for s in secrets_:
-            sec = O.load_secret(c, s["id"])
-            if sec:
-                O.revoke(provider, sec["token"])                  # best effort at the provider
-        c.execute("delete from integration_secret where project_id=%s and provider=%s", (project["id"], provider))
-        # keep the rows (and the evidence that hangs off them) but switch the integration off
-        c.execute("update integration set status='disconnected', token_reference=null where project_id=%s and platform=%s", (project["id"], provider))
-        c.execute("update source s set is_active=false from integration i where s.integration_id=i.id and i.project_id=%s and i.platform=%s",
-                  (project["id"], provider))
+        O.disconnect(c, project["id"], provider)
     return Response(status_code=204)
 
 

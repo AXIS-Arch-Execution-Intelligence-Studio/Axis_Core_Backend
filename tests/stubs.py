@@ -66,6 +66,8 @@ def _gemini_reply(prompt: str) -> dict:
     return {}
 
 
+LOGOUTS: list[str] = []    # scope of each logout call ("global" after a password reset)
+RECOVER: list[dict] = []   # password-reset emails Core asked for
 RAG = {"token": "rag-test-token", "down": False}
 
 
@@ -132,7 +134,31 @@ class H(BaseHTTPRequestHandler):
             for e, u in list(USERS.items()):
                 if u["id"] == m.group(1):
                     USERS.pop(e)
+            with psycopg.connect(DB_URL["url"], autocommit=True) as c:        # same as Supabase: the profile goes with the login
+                c.execute("delete from auth.users where id=%s", (m.group(1),))
             return self._send(200, {})
+        self._send(404, {})
+
+    def do_PUT(self):
+        """PUT /auth/v1/user: change the password of the token's owner (the reset link's token)."""
+        u = urlparse(self.path)
+        body = self._body()
+        CALLS.append(("PUT", u.path, dict(self.headers)))
+        if u.path == "/auth/v1/user":
+            try:
+                claims = jwt.decode((self.headers.get("Authorization") or "")[7:], PRIV.public_key(), algorithms=["ES256"], audience="authenticated",
+                                    options={"verify_iss": False})
+            except jwt.PyJWTError:
+                return self._send(401, {"msg": "invalid JWT"})
+            usr = next((x for x in USERS.values() if x["id"] == claims["sub"]), None)
+            if not usr:
+                return self._send(401, {"msg": "user not found"})
+            if body.get("password") == usr["password"]:
+                return self._send(422, {"msg": "New password should be different from the old password.", "error_code": "same_password"})
+            if len(body.get("password", "")) < 6:
+                return self._send(422, {"msg": "Password should be at least 6 characters", "error_code": "weak_password"})
+            usr["password"] = body["password"]
+            return self._send(200, {"id": usr["id"]})
         self._send(404, {})
 
     def _rag(self, project_id: str):
@@ -181,7 +207,11 @@ class H(BaseHTTPRequestHandler):
                 if not email:
                     return self._send(400, {"error": "invalid_grant"})
                 return self._send(200, issue(email))
+        if u.path == "/auth/v1/recover":      # "send the reset email": nothing is sent, the call is recorded for the tests
+            RECOVER.append({"email": body.get("email"), "redirect_to": q.get("redirect_to", [""])[0]})
+            return self._send(200, {})
         if u.path == "/auth/v1/logout":
+            LOGOUTS.append(q.get("scope", ["local"])[0])
             return self._send(204)
         if u.path == "/slack/token":     # fake oauth.v2.access
             return self._send(200, {"ok": body.get("code") == "good-code", "error": "invalid_code", "authed_user": {"access_token": "xoxp-test-token", "scope": "channels:read"},

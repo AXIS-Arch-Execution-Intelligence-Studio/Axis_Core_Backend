@@ -663,3 +663,68 @@ def test_disconnect_and_cleanup(api):
         assert c.execute("select count(*) as n from source where project_id=%s and source_type='slack_channel'", (pid,)).fetchone()["n"] == 2
     assert api.call("DELETE", f"/projects/{pid}", t).status_code == 204
     assert ok(api.call("GET", "/projects", t)) == []
+
+
+# ---------------------------------------------------------------- password reset and account deletion
+def _signup(api, name, email, org=None):
+    s = ok(api.call("POST", "/auth/signup", json={"name": name, "email": email, "password": "axis-demo-1", **({"organization": org} if org else {})}))
+    return s["accessToken"]
+
+
+def test_password_reset(api):
+    from tests import stubs as ST
+
+    _signup(api, "Rita", "rita@reset.io")
+    # always the same answer, whether or not the email has an account; only the app's own addresses are accepted as the link target
+    for email in ("rita@reset.io", "nobody@reset.io"):
+        assert api.call("POST", "/auth/forgot-password", json={"email": email}).status_code == 204
+    assert [x["email"] for x in ST.RECOVER[-2:]] == ["rita@reset.io", "nobody@reset.io"]
+    assert ST.RECOVER[-1]["redirect_to"] == "http://localhost:5173/reset-password"
+    api.call("POST", "/auth/forgot-password", json={"email": "rita@reset.io", "redirectTo": "https://evil.example/steal"})
+    assert ST.RECOVER[-1]["redirect_to"] == "http://localhost:5173/reset-password"
+    api.call("POST", "/auth/forgot-password", json={"email": "rita@reset.io", "redirectTo": "http://localhost:5173/new-password"})
+    assert ST.RECOVER[-1]["redirect_to"] == "http://localhost:5173/new-password"
+    assert api.call("POST", "/auth/forgot-password", json={"email": "not-an-email"}).status_code == 422
+    # the emailed link carries a token; the app sends it back with the new password
+    token = ST.issue("rita@reset.io")["access_token"]
+    assert api.call("POST", "/auth/reset-password", json={"accessToken": token, "password": "short"}).status_code == 422
+    assert api.call("POST", "/auth/reset-password", json={"accessToken": "garbage", "password": "brand-new-pass"}).status_code == 401
+    assert api.call("POST", "/auth/reset-password", json={"accessToken": token, "password": "axis-demo-1"}).json()["detail"] == "Choose a password you have not used before."
+    assert api.call("POST", "/auth/reset-password", json={"accessToken": token, "password": "brand-new-pass"}).status_code == 204
+    assert api.call("POST", "/auth/login", json={"email": "rita@reset.io", "password": "axis-demo-1"}).status_code == 401      # old password is gone
+    ok(api.call("POST", "/auth/login", json={"email": "rita@reset.io", "password": "brand-new-pass"}))
+    assert ST.LOGOUTS[-1] == "global"                                          # every other session of Rita was ended
+    # a login that has no profile in Core (not a lead or manager) cannot use the reset
+    ST.USERS["ghost@reset.io"] = {"id": "00000000-0000-0000-0000-00000000dead", "password": "x-x-x-x-x"}
+    assert api.call("POST", "/auth/reset-password", json={"accessToken": ST.issue("ghost@reset.io")["access_token"], "password": "brand-new-pass"}).status_code == 401
+
+
+def test_delete_account(api):
+    from app.db import conn
+
+    # 1) a colleague stays: the data stays, keys move to the colleague, the leaver cannot sign in any more
+    a = _signup(api, "Ann", "ann@del.io", org="Del Org")
+    ok(api.call("POST", "/auth/members", a, json={"name": "Bo", "email": "bo@del.io", "password": "axis-demo-2", "role": "Technical Lead"}), 201)
+    bo = ok(api.call("POST", "/auth/login", json={"email": "bo@del.io", "password": "axis-demo-2"}))["accessToken"]
+    p = ok(api.call("POST", "/projects", a, json={"name": "Kept", "description": ""}), 201)
+    ok(api.call("POST", f"/projects/{p['id']}/keys", a, json={"label": "ann-key"}), 201)
+    assert api.call("DELETE", "/auth/me", a, json={"password": "wrong-pass"}).status_code == 403
+    assert api.call("DELETE", "/auth/me", None, json={"password": "axis-demo-1"}).status_code == 401
+    assert api.call("GET", "/auth/me", a).status_code == 200                                      # a wrong password deleted nothing
+    assert api.call("DELETE", "/auth/me", a, json={"password": "axis-demo-1"}).status_code == 204
+    assert api.call("POST", "/auth/login", json={"email": "ann@del.io", "password": "axis-demo-1"}).status_code == 401
+    assert api.call("GET", "/auth/me", a).status_code == 401                                      # her old token no longer works
+    assert [x["name"] for x in ok(api.call("GET", "/projects", bo))] == ["Kept"]                  # the organization kept its project
+    keys = ok(api.call("GET", f"/projects/{p['id']}/keys", bo))
+    assert [k["label"] for k in keys] == ["ann-key"] and keys[0]["status"] == "active"
+    with conn() as c:
+        assert c.execute("select created_by from api_key where label='ann-key'").fetchone()["created_by"] == c.execute("select id from profile where name='Bo'").fetchone()["id"]
+        assert c.execute("select count(*) as n from profile where name='Ann'").fetchone()["n"] == 0
+
+    # 2) the last member leaves: the whole organization goes with them
+    z = _signup(api, "Cy", "cy@del.io", org="Solo Org")
+    q = ok(api.call("POST", "/projects", z, json={"name": "Gone", "description": ""}), 201)
+    assert api.call("DELETE", "/auth/me", z, json={"password": "axis-demo-1"}).status_code == 204
+    with conn() as c:
+        assert c.execute("select count(*) as n from organization where name='Solo Org'").fetchone()["n"] == 0
+        assert c.execute("select count(*) as n from project where id=%s", (q["id"],)).fetchone()["n"] == 0

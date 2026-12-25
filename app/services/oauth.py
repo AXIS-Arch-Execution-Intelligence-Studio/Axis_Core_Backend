@@ -105,6 +105,19 @@ def load_secret(c, secret_id) -> dict | None:
     return json.loads(decrypt(row["nonce"], row["ciphertext"], str(row["id"])))
 
 
+def disconnect(c, project_id, provider: str) -> None:
+    """Revokes the stored token at the provider (best effort), deletes it, and switches the integration and its sources off.
+    The rows and the evidence that hangs off them stay."""
+    for s in c.execute("select id from integration_secret where project_id=%s and provider=%s", (project_id, provider)).fetchall():
+        sec = load_secret(c, s["id"])
+        if sec:
+            revoke(provider, sec["token"])
+    c.execute("delete from integration_secret where project_id=%s and provider=%s", (project_id, provider))
+    c.execute("update integration set status='disconnected', token_reference=null where project_id=%s and platform=%s", (project_id, provider))
+    c.execute("update source s set is_active=false from integration i where s.integration_id=i.id and i.project_id=%s and i.platform=%s",
+              (project_id, provider))
+
+
 def result_page(ok: bool, provider: str, message: str | None, target_origin: str | None) -> tuple[str, str]:
     """-> (html, nonce). The nonce goes into the CSP header so only OUR inline script can run."""
     nonce = secrets.token_urlsafe(16)

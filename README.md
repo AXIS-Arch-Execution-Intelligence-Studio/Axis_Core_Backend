@@ -82,6 +82,13 @@ Both need an OAuth app whose redirect URL points at this server, so `PUBLIC_BASE
 Keep the tunnel running while connecting (an "endpoint is offline" / ERR_NGROK_3200 page after approving means ngrok is not running).
 If the tunnel address changes, update `PUBLIC_BASE_URL`, the redirect URLs in the Slack/GitHub apps, and restart.
 
+## Accounts
+
+Leads and managers sign up and sign in through Core (`/auth/signup`, `/auth/login`, `/auth/refresh`, `/auth/logout`, `/auth/me`). Also:
+- `POST /auth/forgot-password` `{email, redirectTo?}`: emails a reset link (always 204). The link opens the app's reset page (`redirectTo`, or `<first CORS origin>/reset-password`); that address must be in Supabase's redirect allow-list.
+- `POST /auth/reset-password` `{accessToken, password}`: the page sends the token from the link with the new password; all sessions are ended.
+- `DELETE /auth/me` `{password}`: deletes the account after the password is entered again. If colleagues remain, the organization keeps its data (API keys move to a colleague); if it was the last member, the organization is deleted.
+
 ## MCP server
 
 `POST /mcp` is a FastMCP server (streamable HTTP, `app/mcp_server.py`), mounted inside the Core app. Login is the developer key,
