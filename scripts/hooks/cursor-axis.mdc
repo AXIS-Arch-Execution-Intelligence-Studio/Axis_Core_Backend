@@ -1,0 +1,10 @@
+---
+description: A.X.I.S. team rules check
+alwaysApply: true
+---
+Before writing or changing code for a request, call the `axis_check_request` tool of the `axis` MCP server with the developer's
+request (verbatim) and follow its `status`: "ok" proceed; "override_approved" proceed and say which rule was overridden;
+"cancelled" do not write the code and say what was blocked; "needs_confirmation" ask the developer the returned `question`
+(yes/no), wait, then call `axis_record_decision`. Before editing a file, call `axis_check_file_change` with its repo-relative
+path and the new code; on "confirm" ask the question the same way. If A.X.I.S. is unreachable or slow, say team context is
+unavailable and continue normally.

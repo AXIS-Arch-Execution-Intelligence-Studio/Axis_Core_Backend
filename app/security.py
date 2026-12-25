@@ -95,7 +95,8 @@ def require_project(pid: str, user: dict = Depends(current_user)) -> dict:
 
 
 # ---------------------------------------------------------------- API key (developers' agents)
-def require_api_key(authorization: str | None = Header(default=None)) -> dict:
+def authenticate_api_key(authorization: str | None) -> dict:
+    """`Authorization: Bearer axis_live_...` -> {api_key_id, project_id, label}, or 401. Shared by the HTTP endpoints and the MCP server."""
     if not authorization or not authorization.lower().startswith("bearer "):
         raise err(401, "Missing API key.")
     token = authorization.split(" ", 1)[1].strip()
@@ -109,3 +110,7 @@ def require_api_key(authorization: str | None = Header(default=None)) -> dict:
     if not row:
         raise err(401, "Invalid or revoked API key.")
     return {"api_key_id": row["id"], "project_id": row["project_id"], "label": row["label"]}
+
+
+def require_api_key(authorization: str | None = Header(default=None)) -> dict:
+    return authenticate_api_key(authorization)

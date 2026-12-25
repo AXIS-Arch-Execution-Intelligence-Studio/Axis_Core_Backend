@@ -144,3 +144,38 @@ def test_claude_hook_asks_on_conflict_and_fails_open():
     def down(p, b):
         raise OSError("offline")
     assert hook.build_output("hi", down) is None
+
+
+# ---------------------------------------------------------------- structural check (services/structure.py)
+from app.services.structure import evaluate, imports_in  # noqa: E402
+
+COMPS = {
+    "ui": {"label": "Web UI", "prefixes": ["src/ui"]},
+    "api": {"label": "API", "prefixes": ["src/api", "app/routers"]},
+    "db": {"label": "Main DB", "prefixes": ["src/db"]},
+}
+ARROWS = {("ui", "api"), ("api", "db")}
+
+
+def test_imports_are_read_from_python_and_js():
+    code = "import os\nfrom app.db import conn\nimport {a} from './x'\nimport b from '@/lib/y'\nconst z = require('../db/z')\n  import json, sys\n"
+    assert imports_in(code) == ["os", "app.db", "./x", "@/lib/y", "../db/z", "json"]
+    assert imports_in("") == [] and imports_in(None) == []
+
+
+def test_structure_allows_arrows_and_flags_missing_ones():
+    ok_ = evaluate(COMPS, ARROWS, "src/ui/page.ts", ["react", "../api/client"])
+    assert ok_["decision"] == "allow" and ok_["component"] == "Web UI" and ok_["violations"] == []
+    bad = evaluate(COMPS, ARROWS, "src/ui/page.ts", ["../db/conn", "../api/client"])           # UI -> DB has no arrow
+    assert bad["decision"] == "confirm" and bad["violations"] == [{"import": "../db/conn", "from": "Web UI", "to": "Main DB"}]
+    assert "Proceed anyway?" in bad["question"] and "src/ui/page.ts" in bad["question"]
+    py = evaluate(COMPS, ARROWS, "app/routers/x.py", ["src.db.conn", ".sibling", "fastapi"])    # API -> DB is allowed
+    assert py["decision"] == "allow"
+    assert evaluate(COMPS, ARROWS, "src/db/q.py", ["src.api.main"])["decision"] == "confirm"   # DB -> API has no arrow
+    assert evaluate(COMPS, ARROWS, "src/ui/a.ts", ["./b"])["decision"] == "allow"              # same component
+
+
+def test_structure_is_silent_when_it_cannot_be_sure():
+    assert evaluate({}, set(), "src/ui/a.ts", ["../db/x"]) == {"configured": False, "component": None, "violations": [], "decision": "allow", "reason": "", "question": None}
+    out = evaluate(COMPS, ARROWS, "docs/readme.md", ["../src/db/x"])                            # a file no component owns
+    assert out["decision"] == "allow" and out["component"] is None

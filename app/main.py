@@ -7,16 +7,21 @@ from fastapi.responses import JSONResponse
 
 from .config import get_settings
 from .db import close_pool, conn, init_pool
-from .routers import auth, docs, integrations, mcp, projects, rag, setup
+from .mcp_server import mcp as axis_mcp
+from .routers import auth, docs, integrations, projects, rag, setup
+
+
+mcp_app = axis_mcp.http_app(path="/mcp")          # the MCP server; its session manager needs its own lifespan
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app: FastAPI):
     try:
         init_pool()
     except Exception as e:  # unconfigured: stay up so the frontend setup screen can fill in .env
         print(f"[axis] database not ready ({type(e).__name__}: {str(e)[:200]}); check DATABASE_URL in .env or open the frontend /setup page")
-    yield
+    async with mcp_app.lifespan(app):
+        yield
     close_pool()
 
 
@@ -44,5 +49,6 @@ def health():
     return {"ok": True}
 
 
-for r in (auth.router, projects.router, docs.router, integrations.router, rag.router, mcp.router, setup.router):
+for r in (auth.router, projects.router, docs.router, integrations.router, rag.router, setup.router):
     app.include_router(r)
+app.router.routes.extend(mcp_app.routes)          # POST /mcp (streamable HTTP)

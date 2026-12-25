@@ -101,16 +101,18 @@ def list_rules(c: Connection, project_id) -> list[dict]:
 
 
 def log_check(c: Connection, project_id, *, event: str, prompt: str, api_key_id=None, agent: str | None = None, status: str = "ok",
-              retrieved_node_ids: list | None = None, llm_output: dict | None = None, timings_ms: dict | None = None) -> str:
+              retrieved_node_ids: list | None = None, llm_output: dict | None = None, timings_ms: dict | None = None,
+              file_paths: list[str] | None = None) -> str:
     """Every context request / prompt check writes one check_log row. Returns its id (a developer's answer links to it).
     The callers say context/check/decision and allow/confirm/failed; the table holds the RAG words (query/prompt, ok/conflict/degraded)."""
     event = "query" if event == "context" else "prompt"
     status = {"allow": "ok", "confirm": "conflict", "failed": "degraded"}.get(status, status)
     return c.execute(
-        """insert into check_log (project_id, api_key_id, agent, event, prompt, status, retrieved_node_ids, llm_output, timings_ms)
-           values (%s,%s,%s,%s,%s,%s,%s::uuid[],%s,%s) returning id""",
+        """insert into check_log (project_id, api_key_id, agent, event, prompt, status, retrieved_node_ids, llm_output, timings_ms, file_paths)
+           values (%s,%s,%s,%s,%s,%s,%s::uuid[],%s,%s,%s) returning id""",
         (project_id, api_key_id, agent[:100] if agent else None, event, prompt, status, retrieved_node_ids or None,
-         Jsonb(llm_output) if llm_output is not None else None, Jsonb(timings_ms) if timings_ms is not None else None),
+         Jsonb(llm_output) if llm_output is not None else None, Jsonb(timings_ms) if timings_ms is not None else None,
+         Jsonb(file_paths or [])),
     ).fetchone()["id"]
 
 

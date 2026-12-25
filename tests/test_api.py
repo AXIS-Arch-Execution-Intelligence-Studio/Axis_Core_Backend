@@ -360,61 +360,173 @@ def test_rag_context_check_decision(api):
     assert ok(api.call("GET", "/audit", S["zed"])) == []                                      # audit is per organization
 
 
-def test_mcp_prototype(api):
-    key = S["key"]
+def mcp_client(api, key=None, on_ask=None, mode="auto"):
+    """A real MCP client (FastMCP's) talking to the running server over streamable HTTP. `on_ask` answers elicitation."""
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
 
-    def rpc(method, params=None, i=1, k=key):
-        return api.call("POST", "/mcp", k, json={"jsonrpc": "2.0", "id": i, "method": method, **({"params": params} if params else {})})
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    return Client(StreamableHttpTransport(api.base + "/mcp", headers=headers), elicitation_handler=on_ask, mode=mode)
 
-    assert rpc("initialize", {}).json()["result"]["serverInfo"]["name"] == "axis-prototype"
-    names = {t["name"] for t in rpc("tools/list").json()["result"]["tools"]}
-    assert names == {"axis_get_context", "axis_check_request", "axis_record_decision"}
-    r = rpc("tools/call", {"name": "axis_check_request", "arguments": {"request": "store the redis session data in MongoDB instead"}}).json()["result"]
-    assert r["structuredContent"]["decision"] == "confirm" and "Proceed anyway?" in r["structuredContent"]["question"]
-    bad = rpc("tools/call", {"name": "axis_record_decision", "arguments": {"constraint_ref": "NOPE-1", "request": "x", "approved": True}}).json()["result"]
-    assert bad["isError"] is True
-    assert rpc("tools/call", {"name": "nope", "arguments": {}}).json()["error"]["code"] == -32602
-    assert rpc("nope").json()["error"]["code"] == -32601
-    assert api.call("POST", "/mcp", key, json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code == 202
-    assert api.call("POST", "/mcp", None, json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code == 401
+
+@pytest.mark.parametrize("mode", ["legacy", "auto"])   # older clients are asked with ctx.elicit, 2026-07-28 clients through input-required rounds
+def test_mcp_server(api, mode):
+    import asyncio
+
+    from fastmcp.exceptions import ToolError
+
+    from app.db import conn
+
+    ask = {"answer": "Yes, proceed anyway", "n": 0}
+
+    async def on_ask(message, response_type, params, context):
+        ask["n"] += 1
+        ask["message"] = message
+        return ask["answer"]
+
+    def decisions():
+        with conn() as c:
+            return c.execute("select approved, channel from hitl_decision where project_id=%s order by created_at", (S["pid"],)).fetchall()
+
+    async def run():
+        async with mcp_client(api, S["key"], on_ask, mode) as c:
+            assert {t.name for t in await c.list_tools()} == {"axis_get_context", "axis_check_request", "axis_record_decision", "axis_check_file_change"}
+            ctx = (await c.call_tool("axis_get_context", {"query": "caching"})).data
+            assert "rules" in ctx
+            ok_ = (await c.call_tool("axis_check_request", {"request": "add a health endpoint"})).data
+            assert ok_["status"] == "ok" and ok_["decision"] == "allow" and ask["n"] == 0
+            before = decisions()
+            bad = "store the redis session data in MongoDB instead"
+            yes = (await c.call_tool("axis_check_request", {"request": bad})).data           # the developer says yes in their agent
+            assert yes["status"] == "override_approved" and "Proceed anyway?" in ask["message"] and ask["n"] == 1
+            ask["answer"] = "No, cancel the request"
+            no = (await c.call_tool("axis_check_request", {"request": bad})).data
+            assert no["status"] == "cancelled"
+            rows = decisions()[len(before):]
+            assert [(r["approved"], r["channel"]) for r in rows] == [(True, "elicitation"), (False, "elicitation")]
+            # argument checks
+            for args in ({"request": ""}, {"request": "x" * 4001}):
+                with pytest.raises(ToolError):
+                    await c.call_tool("axis_check_request", args)
+            with pytest.raises(ToolError):
+                await c.call_tool("axis_record_decision", {"constraint_ref": "NOPE-1", "request": "x", "approved": True})
+
+    asyncio.run(run())
+
+    async def no_elicitation():                       # a client that cannot show the prompt: the agent asks in chat
+        async with mcp_client(api, S["key"], mode=mode) as c:
+            r = (await c.call_tool("axis_check_request", {"request": "store the redis session data in MongoDB instead"})).data
+            assert r["status"] == "needs_confirmation" and r["checkId"] and "Proceed anyway?" in r["question"]
+            await c.call_tool("axis_record_decision", {"constraint_ref": r["constraint"]["ref"], "request": "x", "approved": False, "check_id": r["checkId"]})
+
+    asyncio.run(no_elicitation())
+    assert decisions()[-1]["channel"] == "chat" and decisions()[-1]["approved"] is False
+
+
+def test_structural_file_check(api):
+    """A file change is checked against the structural canvas; the answer is recorded without a rule (node_id empty)."""
+    import asyncio
+
+    from app.db import conn
+
+    pid, t = S["pid"], S["tok"]
+    snap = {"nodes": [{"id": "u", "data": {"label": "Web UI", "codePaths": ["src/ui"]}}, {"id": "d", "data": {"label": "Main DB", "codePaths": ["src/db/**"]}},
+                      {"id": "a", "data": {"label": "API", "codePaths": ["src/api"]}}],
+            "edges": [{"id": "e1", "source": "u", "target": "a"}, {"id": "e2", "source": "a", "target": "d"}], "summary": "test"}
+    from app.db import Jsonb
+    with conn() as c:
+        v = c.execute("select coalesce(max(version),0)+1 as v from canvas_version where project_id=%s and kind='structural'", (pid,)).fetchone()["v"]
+        c.execute("insert into canvas_version (project_id, kind, version, snapshot) values (%s,'structural',%s,%s)", (pid, v, Jsonb(snap)))
+    try:
+        r = ok(api.call("POST", "/rag/file-check", S["key"], json={"file_path": "src/ui/page.ts", "code": "import x from '../db/conn'\nimport y from '../api/c'\n"}))
+        assert r["decision"] == "confirm" and r["component"] == "Web UI" and r["violations"][0]["to"] == "Main DB" and r["checkId"]
+        assert ok(api.call("POST", "/rag/file-check", S["key"], json={"file_path": "src/ui/page.ts", "imports": ["../api/c"]}))["decision"] == "allow"
+        assert api.call("POST", "/rag/file-check", None, json={"file_path": "x"}).status_code == 401
+
+        async def via_mcp():
+            async with mcp_client(api, S["key"]) as c:
+                out = (await c.call_tool("axis_check_file_change", {"file_path": "src/ui/page.ts", "imports": ["../db/conn"]})).data
+                assert out["decision"] == "confirm"
+                await c.call_tool("axis_record_decision", {"request": "edit src/ui/page.ts", "approved": False, "check_id": out["checkId"]})
+                try:
+                    await c.call_tool("axis_record_decision", {"request": "x", "approved": True})        # neither a rule nor a check
+                except Exception:  # noqa: BLE001
+                    return out["checkId"]
+                raise AssertionError("an answer with no rule and no check must be refused")
+
+        check_id = asyncio.run(via_mcp())
+        with conn() as c:
+            h = c.execute("select node_id, approved from hitl_decision where check_id=%s", (check_id,)).fetchone()
+            log = c.execute("select file_paths, status from check_log where id=%s", (check_id,)).fetchone()
+        assert h["node_id"] is None and h["approved"] is False and log["file_paths"] == ["src/ui/page.ts"] and log["status"] == "conflict"
+    finally:
+        with conn() as c:
+            c.execute("delete from canvas_version where project_id=%s and kind='structural' and version=%s", (pid, v))
+
+
+def test_mcp_needs_a_valid_key(api):
+    import asyncio
+
+    from fastmcp.exceptions import ToolError
+
+    async def run(key):
+        async with mcp_client(api, key) as c:
+            await c.call_tool("axis_get_context", {"query": "x"})
+
+    for key in (None, "axis_live_wrong", "not-a-key"):
+        with pytest.raises(ToolError):
+            asyncio.run(run(key))
 
 
 def test_mcp_rejects_non_boolean_approval(api):
     """"false" as text is truthy in Python: it must be refused, not logged as an approval."""
+    import asyncio
+
+    from fastmcp.exceptions import ToolError
+
     from app.db import conn
 
     def count():
         with conn() as c:
             return c.execute("select count(*) as n from hitl_decision where project_id=%s", (S["pid"],)).fetchone()["n"]
 
+    async def run(approved):
+        async with mcp_client(api, S["key"]) as c:
+            await c.call_tool("axis_record_decision", {"constraint_ref": S["con_ref"], "request": "x", "approved": approved})
+
     before = count()
     for approved in ("false", "true", 0, 1, None):
-        r = api.call("POST", "/mcp", S["key"], json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "axis_record_decision", "arguments": {"constraint_ref": S["con_ref"], "request": "x", "approved": approved}}})
-        assert r.json()["result"]["isError"] is True, approved
+        with pytest.raises(ToolError):
+            asyncio.run(run(approved))
     assert count() == before
 
 
 def test_mcp_slow_tool_does_not_stall_the_server(api, monkeypatch):
-    from app.routers import mcp
+    import asyncio
+
+    from app.services import agent_tools
 
     started, release = threading.Event(), threading.Event()
 
-    def slow(key, args):
+    def slow(key, request, agent=None):
         started.set()
         release.wait(5)
-        return {}
+        return {"decision": "allow", "reason": "", "degraded": False, "constraint": None, "question": None, "checkId": "x"}
 
-    monkeypatch.setitem(mcp.TOOLS["axis_check_request"], "fn", slow)
+    monkeypatch.setattr(agent_tools, "check_request", slow)
+
+    async def call():
+        async with mcp_client(api, S["key"]) as c:
+            return (await c.call_tool("axis_check_request", {"request": "x"})).data
+
     with ThreadPoolExecutor(1) as pool:
-        call = pool.submit(api.call, "POST", "/mcp", S["key"], json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "axis_check_request", "arguments": {"request": "x"}}})
+        fut = pool.submit(asyncio.run, call())
         assert started.wait(5)
         try:
             assert requests.get(api.base + "/health", timeout=2).status_code == 200
         finally:
             release.set()
-        assert call.result().status_code == 200
+        assert fut.result()["status"] == "ok"
 
 
 def test_claude_hook_end_to_end(api):
@@ -440,6 +552,62 @@ def test_claude_hook_end_to_end(api):
     assert run("add a redis session cache") is None                         # harmless prompt: silent
     assert run("store sessions in mongodb", key="axis_live_wrong") is None  # bad key: fail open, never block
     assert run("store sessions in mongodb", url="http://127.0.0.1:9") is None  # server down: fail open
+
+
+def test_pretool_hooks_end_to_end(api):
+    """Claude Code PreToolUse/PostToolUse and Antigravity hooks, run as the agents run them, against the running server."""
+    import json
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    from app.db import Jsonb, conn
+
+    pid = S["pid"]
+    hooks = pathlib.Path(__file__).resolve().parents[1] / "scripts/hooks"
+    snap = {"nodes": [{"id": "u", "data": {"label": "Web UI", "codePaths": ["src/ui"]}}, {"id": "d", "data": {"label": "Main DB", "codePaths": ["src/db"]}}],
+            "edges": [], "summary": "test"}
+    with conn() as c:
+        v = c.execute("select coalesce(max(version),0)+1 as v from canvas_version where project_id=%s and kind='structural'", (pid,)).fetchone()["v"]
+        c.execute("insert into canvas_version (project_id, kind, version, snapshot) values (%s,'structural',%s,%s)", (pid, v, Jsonb(snap)))
+
+    def run(script, payload, key=S["key"], url=api.base):
+        p = subprocess.run([sys.executable, str(hooks / script)], input=json.dumps(payload), capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "AXIS_URL": url, "AXIS_KEY": key})
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout) if p.stdout.strip() else None
+
+    root = "/work/proj"
+    bad = {"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_use_id": "toolu_test_1", "cwd": root,
+           "tool_input": {"file_path": f"{root}/src/ui/page.ts", "content": "import db from '../db/conn'\n"}}
+    try:
+        out = run("axis_claude_pretool_hook.py", bad)["hookSpecificOutput"]
+        assert out["hookEventName"] == "PreToolUse" and out["permissionDecision"] == "ask" and "Proceed anyway?" in out["permissionDecisionReason"]
+        fine = {**bad, "tool_use_id": "toolu_test_2", "tool_input": {"file_path": f"{root}/src/ui/page.ts", "content": "import React from 'react'\n"}}
+        assert run("axis_claude_pretool_hook.py", fine) is None                                                   # harmless edit: silent
+        assert run("axis_claude_pretool_hook.py", {**bad, "tool_name": "Read"}) is None                           # not a write tool
+        assert run("axis_claude_pretool_hook.py", bad, key="axis_live_wrong") is None                              # bad key: fail open
+        assert run("axis_claude_pretool_hook.py", bad, url="http://127.0.0.1:9") is None                          # server down: fail open
+        # the tool ran after the question = the developer said yes: PostToolUse records it, without a rule
+        assert run("axis_claude_pretool_hook.py", {**bad, "hook_event_name": "PostToolUse"}) is None
+        with conn() as c:
+            h = c.execute("select h.node_id, h.approved, h.channel from hitl_decision h join check_log l on l.id=h.check_id "
+                          "where l.project_id=%s and l.file_paths=%s::jsonb", (pid, json.dumps(["src/ui/page.ts"]))).fetchall()
+        assert any(r["node_id"] is None and r["approved"] is True and r["channel"] == "elicitation" for r in h)
+
+        ag_bad = {"hookEventName": "PreToolUse", "workspacePaths": [root], "toolCall": {"name": "write_file", "args": {"Path": f"{root}/src/ui/page.ts", "Content": "import db from '../db/conn'\n"}}}
+        out = run("axis_antigravity_hook.py", ag_bad)
+        assert out["decision"] == "ask" and "A.X.I.S." in out["reason"]
+        assert run("axis_antigravity_hook.py", {**ag_bad, "toolCall": {"name": "read_file", "args": {"Path": f"{root}/src/ui/page.ts"}}}) is None
+        pi = {"hookEventName": "PreInvocation", "conversationId": "conv-" + os.urandom(4).hex(), "lastUserInput": "store the redis session data in MongoDB instead"}
+        step = run("axis_antigravity_hook.py", pi)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "Proceed anyway?" in step and "axis_record_decision" in step
+        assert run("axis_antigravity_hook.py", pi) is None                                                         # same message, later model call: not checked again
+        assert run("axis_antigravity_hook.py", {**pi, "conversationId": "c2" + os.urandom(3).hex(), "lastUserInput": "add a redis session cache"}) is None
+    finally:
+        with conn() as c:
+            c.execute("delete from canvas_version where project_id=%s and kind='structural' and version=%s", (pid, v))
 
 
 def test_supersession_and_drift(api):

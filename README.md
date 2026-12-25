@@ -82,18 +82,21 @@ Both need an OAuth app whose redirect URL points at this server, so `PUBLIC_BASE
 Keep the tunnel running while connecting (an "endpoint is offline" / ERR_NGROK_3200 page after approving means ngrok is not running).
 If the tunnel address changes, update `PUBLIC_BASE_URL`, the redirect URLs in the Slack/GitHub apps, and restart.
 
-## MCP prototype
+## MCP server
 
-`POST /mcp` is a stand-in for the future FastMCP server (JSON-RPC 2.0 over HTTP: `initialize`, `ping`, `tools/list`, `tools/call`).
-It has three tools, `axis_get_context`, `axis_check_request` and `axis_record_decision`, and uses the same `Authorization: Bearer axis_live_...` key.
+`POST /mcp` is a FastMCP server (streamable HTTP, `app/mcp_server.py`), mounted inside the Core app. Login is the developer key,
+`Authorization: Bearer axis_live_...`, checked on every call. Four tools:
 
-```bash
-curl -X POST localhost:8000/mcp -H "Authorization: Bearer $AXIS_KEY" -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axis_check_request","arguments":{"request":"store passwords in plain text"}}}'
-```
+| Tool | What it does |
+|---|---|
+| `axis_get_context` | the active rules that matter for a task |
+| `axis_check_request` | does a request break a rule? On a conflict the developer gets a native yes/no prompt (MCP elicitation, older and newer clients); a client without prompts gets `needs_confirmation` and the agent asks in chat |
+| `axis_record_decision` | saves the yes/no answer (chat fallback; also used for file-change conflicts) |
+| `axis_check_file_change` | structural check: does a file change add a dependency the architecture canvas does not allow? |
 
-The tool logic lives in `app/services/agent_tools.py` and is shared with `/rag/*`. To swap in FastMCP, register those three functions as its
-tools and delete `app/routers/mcp.py`. The frontend's Developer Access snippets still show `http://localhost:8443/mcp`; use `http://localhost:8000/mcp` for the prototype.
+Tool logic is in `app/services/agent_tools.py` and shared with `/rag/context`, `/rag/check`, `/rag/decision` and `/rag/file-check`.
+The structural check needs `data.codePaths` (a list such as `["src/db"]`) on the components of the structural canvas; without it the check
+stays silent. The frontend does not offer that field yet. Its Developer Access snippets still show `http://localhost:8443/mcp`; Core serves `/mcp` on its own port (`http://localhost:8000/mcp`).
 
 ## Connect a coding agent (Claude Code)
 
@@ -105,7 +108,7 @@ Goal: every prompt you type is checked by A.X.I.S. first; on a conflict the agen
    export AXIS_URL=http://localhost:8000      # or your ngrok https address
    export AXIS_KEY=axis_live_...
    ```
-3. Add the MCP server (tools: `axis_get_context`, `axis_check_request`, `axis_record_decision`):
+3. Add the MCP server (tools: `axis_get_context`, `axis_check_request`, `axis_record_decision`, `axis_check_file_change`):
    ```bash
    claude mcp add --transport http axis "$AXIS_URL/mcp" --header "Authorization: Bearer $AXIS_KEY"
    ```
@@ -114,15 +117,25 @@ Goal: every prompt you type is checked by A.X.I.S. first; on a conflict the agen
    { "hooks": { "UserPromptSubmit": [ { "hooks": [ { "type": "command",
        "command": "python3 /absolute/path/to/Axis_Core/scripts/hooks/axis_claude_hook.py" } ] } ] } }
    ```
-5. Try a prompt that breaks one of your rules. Claude should ask the yes/no question before doing anything. Check the audit view for the logged decision.
+5. Optional, the structural check before the agent edits a file (needs `codePaths` on the structural canvas, see above). Register the same script for both events:
+   ```json
+   { "hooks": {
+       "PreToolUse":  [ { "matcher": "Write|Edit|MultiEdit", "hooks": [ { "type": "command", "command": "python3 /absolute/path/to/Axis_Core/scripts/hooks/axis_claude_pretool_hook.py" } ] } ],
+       "PostToolUse": [ { "matcher": "Write|Edit|MultiEdit", "hooks": [ { "type": "command", "command": "python3 /absolute/path/to/Axis_Core/scripts/hooks/axis_claude_pretool_hook.py" } ] } ] } }
+   ```
+   A conflict makes Claude Code show its own yes/no prompt; a "yes" is recorded afterwards. A "no" is not recorded (the tool never runs), but the check stays in the audit log.
+6. Try a prompt that breaks one of your rules. Claude should ask the yes/no question before doing anything. Check the audit view for the logged decision.
 
-The hook never blocks: if A.X.I.S. is slow or down (4 s limit), the prompt goes through. Other agents (Cursor, Antigravity) can use the MCP server
-(step 3 equivalent in their MCP settings); their prompt hooks are not built yet. The MCP endpoint is a prototype and has not been tried with a real MCP client yet.
+The hooks never block: if A.X.I.S. is slow or down (4 s limit), the prompt or edit goes through.
+
+### Other agents
+- Antigravity: `scripts/hooks/axis_antigravity_hook.py` for `PreInvocation` and `PreToolUse` in `.agents/hooks.json`, plus the MCP server in its MCP settings. Written from Antigravity's hooks page and NOT yet run inside Antigravity.
+- Cursor: add the MCP server and copy `scripts/hooks/cursor-axis.mdc` to `.cursor/rules/`, so the agent calls the tools itself. No Cursor hook script yet: Cursor's hook output format could not be verified (its docs page redirected to another site).
 
 ## Status
 
 - Done: everything above, rule extraction from documents and Slack/GitHub evidence (each rule keeps its exact source quote), supersession, drift alerts from GitHub pull requests, audit log.
-- Not built yet: the real FastMCP server described in the project plan. Today agents use `/rag/*` or the `/mcp` prototype above.
+- MCP: the FastMCP server, the Claude Code hooks and the structural check are tested against a real MCP client; they have not been run in a real Claude Code, Cursor or Antigravity session yet.
 - Not covered by automated tests: real Gemini output, real Slack/GitHub OAuth, real Supabase Auth, a real GitHub pull request payload (drift needs `meta.headSha`, `meta.path`, `meta.line` and a PR number from the connector).
 
 ## Notes
